@@ -191,22 +191,26 @@ def get_breakout_size_markers(
     return star, two_stars, two_x_away, two_x_away_two_stars
 
 def check_away_and_breakout(df_scan, ema_1h_51_df, ema_4h_51_df, ema_4h_101_df, ema_period, breakout_type, vol_mode, vol_condition, vol_lookback, date_filter_enabled, start_datetime, end_datetime, skip_htf_dist=False):
-    """Scan dataframe for EMA away + chosen Volume filter + Breakout using fast array indexing."""
-    min_required = ema_period + vol_lookback + 5
+    """Scan dataframe for EMA away + chosen Volume/BB filter + Breakout using fast array indexing."""
+    min_required = max(ema_period + vol_lookback + 5, 25)
     n_rows = len(df_scan) if df_scan is not None else 0
     if df_scan is None or n_rows < min_required:
         return []
 
-    ema_series = df_scan['close'].ewm(span=ema_period, adjust=False).mean()
-    bb_middle = df_scan['close'].rolling(window=20).mean()
-    bb_std = df_scan['close'].rolling(window=20).std(ddof=0)
+    close_series = df_scan['close']
+    ema_series = close_series.ewm(span=ema_period, adjust=False).mean()
+    tf_ema_51_arr = close_series.ewm(span=51, adjust=False).mean().to_numpy(dtype=float)
+    tf_ema_101_arr = close_series.ewm(span=101, adjust=False).mean().to_numpy(dtype=float)
+
+    bb_middle = close_series.rolling(window=20).mean()
+    bb_std = close_series.rolling(window=20).std(ddof=0)
     bb_upper_arr = (bb_middle + (2 * bb_std)).to_numpy()
     bb_lower_arr = (bb_middle - (2 * bb_std)).to_numpy()
 
     high_arr = df_scan['high'].to_numpy(dtype=float)
     low_arr = df_scan['low'].to_numpy(dtype=float)
     open_arr = df_scan['open'].to_numpy(dtype=float)
-    close_arr = df_scan['close'].to_numpy(dtype=float)
+    close_arr = close_series.to_numpy(dtype=float)
     vol_arr = df_scan['volume'].to_numpy(dtype=float)
     ema_arr = ema_series.to_numpy(dtype=float)
     times_list = df_scan['datetime_ist'].tolist()
@@ -228,12 +232,24 @@ def check_away_and_breakout(df_scan, ema_1h_51_df, ema_4h_51_df, ema_4h_101_df, 
         vol = vol_arr[i]
         ema = ema_arr[i]
 
-        # 1. Check Away condition (Touch Nothing)
+        # 1. Check Away condition (Touch Nothing on EMA)
         is_away_above = (low > ema) and (high > ema) and (open_p > ema) and (close_p > ema)
         is_away_below = (high < ema) and (low < ema) and (open_p < ema) and (close_p < ema)
 
         if not (is_away_above or is_away_below):
             continue
+
+        bb_upper = bb_upper_arr[i]
+        bb_lower = bb_lower_arr[i]
+
+        # Away from Bollinger Band check: entire candle (high, low, open, close) completely outside upper or lower band
+        if vol_mode == "Away from Bollinger Band":
+            if np.isnan(bb_upper) or np.isnan(bb_lower):
+                continue
+            outside_upper_bb = (low > bb_upper) and (high > bb_upper) and (open_p > bb_upper) and (close_p > bb_upper)
+            outside_lower_bb = (high < bb_lower) and (low < bb_lower) and (open_p < bb_lower) and (close_p < bb_lower)
+            if not (outside_upper_bb or outside_lower_bb):
+                continue
 
         # 2. Volume Filter Checks
         if vol_lookback > 0:
@@ -245,8 +261,6 @@ def check_away_and_breakout(df_scan, ema_1h_51_df, ema_4h_51_df, ema_4h_101_df, 
                 if not np.all(vol < prev_vols):
                     continue
 
-        bb_upper = bb_upper_arr[i]
-        bb_lower = bb_lower_arr[i]
         bollinger_tags = []
         if not np.isnan(bb_upper) and high >= bb_upper:
             bollinger_tags.append("(BU)")
@@ -325,6 +339,11 @@ def check_away_and_breakout(df_scan, ema_1h_51_df, ema_4h_51_df, ema_4h_101_df, 
                 else:
                     trend_symbol = "⚪"
 
+                # Selected scan timeframe 51 EMA vs 101 EMA at setup candle index i
+                tf_51_val = tf_ema_51_arr[i]
+                tf_101_val = tf_ema_101_arr[i]
+                tf_trend_symbol = "🔵" if tf_51_val > tf_101_val else "🟠"
+
                 if skip_htf_dist:
                     dist_1h_51 = "N/A"
                     dist_4h_51 = "N/A"
@@ -337,6 +356,7 @@ def check_away_and_breakout(df_scan, ema_1h_51_df, ema_4h_51_df, ema_4h_101_df, 
 
                 matches.append({
                     'trend_symbol': trend_symbol,
+                    'tf_trend_symbol': tf_trend_symbol,
                     'position_tag': position_tag,
                     'bollinger_tag': bollinger_tag,
                     'large_breakout_candle': large_breakout_candle,
@@ -398,7 +418,8 @@ def process_single_symbol(exchange_id, symbol, tf_option, ema_option, breakout_o
             label_parts.append(match['bollinger_tag'])
         label_parts.append(match['position_tag'])
         coin_label = " ".join(label_parts)
-        match['Symbol'] = f"{match['trend_symbol']} {coin_label}"
+        tf_prefix = f"{match['tf_trend_symbol']} " if match.get('tf_trend_symbol') else ""
+        match['Symbol'] = f"{match['trend_symbol']} {tf_prefix}{coin_label}"
 
         symbol_results.append(match)
 
@@ -418,7 +439,7 @@ ema_option = st.sidebar.selectbox("Select EMA Period:", [2, 3, 4, 5, 6, 7], inde
 top_coins_count = st.sidebar.selectbox("Select Top Coins Count (by Volume):", [50, 100, 200, 400, 500, 600, 700], index=1)
 
 # 3. Timeframe Selection
-tf_option = st.sidebar.selectbox("Select Timeframe:", ["15m", "30m", "1h", "2h", "4h", "1d"], index=0)
+tf_option = st.sidebar.selectbox("Select Timeframe:", ["5m", "15m", "30m", "1h", "2h", "4h", "1d"], index=1)
 
 # 4. Breakout Type
 breakout_option = st.sidebar.selectbox(
@@ -442,7 +463,8 @@ vol_mode = st.sidebar.radio(
         "Breakout Vol vs Away Vol", 
         "Away Candle Vol vs Previous Candles (Higher)",
         "Away Candle Vol vs Previous Candles (Lower)",
-        "Breakout Candle Vol vs Previous Candles"
+        "Breakout Candle Vol vs Previous Candles",
+        "Away from Bollinger Band"
     ]
 )
 
@@ -471,6 +493,8 @@ elif vol_mode == "Breakout Candle Vol vs Previous Candles":
         index=2,
         help="Breakout candle ka volume apni pichhli N candles ke volume se zyada hona chahiye."
     )
+elif vol_mode == "Away from Bollinger Band":
+    st.sidebar.caption("Aakhi away candle (High, Low, Open, Close) Upper ke Lower Bollinger Band thi bahar hoy teva scan thashe.")
 
 # 6. Date & Time Filter (IST)
 st.sidebar.subheader("📅 Date & Time Filter (IST)")
@@ -507,7 +531,22 @@ def style_breakout_symbol(row):
 
 # Run Screener Button
 if st.button("🚀 Start Scanning"):
-    candle_limit = max(1500, vol_lookback + 120) if enable_date else max(300, vol_lookback + 100)
+    if enable_date:
+        days_ago = max(0, (datetime.now(IST).date() - selected_date).days)
+        tf_candles_per_day = {
+            "5m": 288,
+            "15m": 96,
+            "30m": 48,
+            "1h": 24,
+            "2h": 12,
+            "4h": 6,
+            "1d": 1,
+        }.get(tf_option, 24)
+        needed_candles = (days_ago * tf_candles_per_day) + vol_lookback + 200
+        candle_limit = max(1500, min(5000, needed_candles))
+    else:
+        candle_limit = max(300, vol_lookback + 100)
+
     st.info(f"Fetching {exchange_label} Top {top_coins_count} pairs and scanning...")
     symbols = get_top_exchange_symbols(exchange_id, top_coins_count)
 
